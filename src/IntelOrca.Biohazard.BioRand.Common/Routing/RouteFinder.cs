@@ -31,7 +31,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
         {
             return new Route(
                 state.Input,
-                state.Next.Count == 0,
+                !state.HasEdgesLeft,
                 state.ItemToKey,
                 string.Join("\n", state.Log));
         }
@@ -40,7 +40,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
         {
             var guaranteedRequirements = GetGuaranteedRequirements(state, start);
             var keys = guaranteedRequirements.Where(x => x.IsKey).Select(x => x.Key!.Value).ToList();
-            var visited = guaranteedRequirements.Where(x => !x.IsKey).Select(x => x.Node!.Value).ToList();
+            var rooms = guaranteedRequirements.Where(x => !x.IsKey).Select(x => x.Node!.Value).ToList();
             var next = new List<Edge>();
             var toVisit = new List<Node> { start };
 
@@ -49,9 +49,9 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             else
                 state = state.AddLog($"Begin subgraph {start}");
             if (fork)
-                state = state.Fork(visited, keys, next);
+                state = state.Fork(rooms, keys, next);
             else
-                state = state.Clear(visited, keys, next);
+                state = state.Clear(rooms, keys, next);
             foreach (var v in toVisit)
                 state = state.VisitNode(v);
 
@@ -93,7 +93,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                     if (!ValidateState(finalState))
                         continue;
 
-                    if (finalState.Next.Count == 0 && finalState.OneWay.Count == 0)
+                    if (!finalState.HasEdgesLeft && finalState.OneWay.Count == 0)
                     {
                         return finalState;
                     }
@@ -105,7 +105,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             }
 
             // If we have left over locked edges, don't bother continuing to next sub graph
-            if (state.Next.Count != 0)
+            if (state.HasEdgesLeft)
             {
                 options.DebugDeadendCallback?.Invoke(CreateDeadEndInfo(state));
                 return state;
@@ -156,7 +156,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                 {
                     if (newState.Visited.Contains(e.Source))
                     {
-                        if (newState.Visited.Contains(e.Destination))
+                        if (newState.Visited.Contains(e.Destination) || newState.IsBehind(e.Destination))
                             continue;
 
                         if (e.Kind == EdgeKind.OneWay || e.Kind == EdgeKind.NoReturn)
@@ -168,7 +168,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                             newState = newState.VisitNode(e.Destination);
                         }
                     }
-                    else
+                    else if (!newState.IsBehind(e.Source))
                     {
                         newState = newState.VisitNode(e.Source);
                     }
@@ -277,6 +277,11 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             foreach (var e in subGraphs)
             {
                 state = state.RemoveOneWay(e);
+                // Crossing a no return edge a second time means the graph led back before it, and the
+                // area past it has already been routed.
+                if (state.Crossed.Contains(e))
+                    continue;
+                state = state.Cross(e);
                 state = DoSubgraph(options, state, e.Destination, rng, false, depth, ct);
             }
             return state;
@@ -340,118 +345,196 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             }
         }
 
+        // What the player must have done to reach the root: each room some edge requires, and each reusable
+        // key, without which the root cannot be reached. Testing one at a time keeps the answer independent of
+        // node order and cycles, and a way in that needs something only reachable past the root never counts.
         private static HashSet<Requirement> GetGuaranteedRequirements(State state, Node root)
         {
-            var map = new Dictionary<Node, HashSet<Requirement>>();
-            map[state.Input.Start] = [new Requirement(state.Input.Start, isSoft: true)];
-            foreach (var n in state.Input.Nodes)
-            {
-                map[n] = GetNodeRequirements(n, []) ?? [n];
-            }
+            var graph = state.Input;
+            var result = new HashSet<Requirement>();
+            if (root == graph.Start)
+                return result;
 
-            var keyMap = new Dictionary<Key, HashSet<Requirement>>();
-            foreach (var key in state.Input.Keys)
-            {
-                keyMap[key] = GetKeyRequirements(key, []);
-            }
+            var reach = new Reach(state, root);
+            var touched = reach.Walk(null, null);
+            if (touched == null)
+                return result;
 
-            var finalMap = new Dictionary<Node, HashSet<Requirement>>();
-            var result = Final(root, []) ?? [];
-            result.UnionWith(result
-                .Where(x => x.Node is Node n && n.IsItem)
-                .Select(x => new Requirement(state.ItemToKey[x.Node!.Value]))
-                .ToArray());
-            result.RemoveWhere(r => r.IsNode && r.IsSoft);
-            result.RemoveWhere(r => r.Key is Key k && k.Kind != KeyKind.Reusuable);
+            // Anything the open walk reached the root without touching can be done without.
+            var rooms = graph.Edges
+                .SelectMany(x => x.RequiredNodes)
+                .Where(x => x != root && touched.Value.Rooms.Contains(x))
+                .Distinct();
+            foreach (var room in rooms)
+            {
+                if (reach.Walk(room, null) == null)
+                    result.Add(new Requirement(room));
+            }
+            foreach (var key in touched.Value.Keys.Where(x => x.Kind == KeyKind.Reusuable))
+            {
+                if (reach.Walk(null, key) == null)
+                    result.Add(new Requirement(key));
+            }
             return result;
+        }
 
-            HashSet<Requirement>? GetNodeRequirements(Node input, HashSet<Node> visited)
+        // Walks from the start towards a target, never entering one room, or never picking up one key.
+        // Everything else is assumed to go the player's way, so a requirement is only claimed when it truly
+        // cannot be avoided: a slot with no key yet can hold any key that fits its group and could still go
+        // there, consumable keys never run out, and an unlocked two-way door can be walked back through.
+        private sealed class Reach
+        {
+            private readonly State _state;
+            private readonly Node _target;
+            private readonly HashSet<Key> _usedKeys;
+            private readonly Dictionary<Node, Key[]> _slotKeys = [];
+
+            public Reach(State state, Node target)
             {
-                if (visited.Contains(input))
+                _state = state;
+                _target = target;
+                _usedKeys = [.. state.Input.Edges.SelectMany(x => x.RequiredKeys)];
+            }
+
+            // The rooms and keys touched on the way to the target, or null if it cannot be reached.
+            public (HashSet<Node> Rooms, HashSet<Key> Keys)? Walk(Node? withoutRoom, Key? withoutKey)
+            {
+                var graph = _state.Input;
+                var visited = new HashSet<Node>();
+                var keys = new HashSet<Key>();
+                var queue = new Queue<Node>();
+                var retry = new Stack<(Edge Edge, Node To)>();
+                // A shut edge waits on one requirement it is missing, and is retried once that is met.
+                var waitingOnRoom = new Dictionary<Node, List<(Edge, Node)>>();
+                var waitingOnKey = new Dictionary<Key, List<(Edge, Node)>>();
+                if (IsAvoided(graph.Start))
                     return null;
 
-                if (map.TryGetValue(input, out var result))
-                    return result;
-
-                visited.Add(input);
-                var sourceNodes = state.Input.GetApplicableEdgesTo(input);
-                foreach (var e in sourceNodes)
+                Visit(graph.Start);
+                while (!visited.Contains(_target))
                 {
-                    var other = e.Inverse(input);
-                    var sub = GetNodeRequirements(other, visited);
-                    if (sub != null)
+                    if (retry.Count != 0)
                     {
-                        if (result == null)
-                            result = [.. sub, .. e.Requires];
-                        else
-                            result.IntersectWith([.. sub, .. e.Requires]);
+                        var (edge, to) = retry.Pop();
+                        Follow(edge, to);
+                    }
+                    else if (queue.Count != 0)
+                    {
+                        var node = queue.Dequeue();
+                        foreach (var edge in graph.GetEdgesFrom(node))
+                            Follow(edge, edge.Destination);
+                        foreach (var edge in graph.GetEdgesTo(node))
+                        {
+                            if (edge.Kind == EdgeKind.TwoWay || edge.Kind == EdgeKind.UnlockTwoWay)
+                                Follow(edge, edge.Source);
+                        }
+                    }
+                    else
+                    {
+                        return null;
                     }
                 }
-                result?.Add(new Requirement(input, isSoft: true));
-                return result;
-            }
+                return (visited, keys);
 
-            HashSet<Requirement> GetKeyRequirements(Key key, HashSet<Key> visited)
-            {
-                if (keyMap.TryGetValue(key, out var result))
-                    return result;
-
-                if (!visited.Add(key))
-                    return [];
-
-                var items = state.ItemToKey.GetKeysContainingValue(key);
-                foreach (var item in items)
+                void Follow(Edge edge, Node to)
                 {
-                    var itemRequirements = new HashSet<Requirement>();
-                    foreach (var ir in map[item])
+                    if (visited.Contains(to) || IsAvoided(to))
+                        return;
+
+                    // An unlock two way door only opens from its source side.
+                    if (edge.Kind == EdgeKind.UnlockTwoWay && !visited.Contains(edge.Source))
                     {
-                        if (ir.Key is Key k)
+                        Wait(waitingOnRoom, edge.Source, edge, to);
+                        return;
+                    }
+                    foreach (var r in edge.Requires)
+                    {
+                        if (r.IsKey)
                         {
-                            foreach (var subr in GetKeyRequirements(k, visited))
+                            var key = r.Key!.Value;
+                            if (!keys.Contains(key))
                             {
-                                itemRequirements.Add(subr);
+                                Wait(waitingOnKey, key, edge, to);
+                                return;
                             }
                         }
                         else
                         {
-                            itemRequirements.Add(ir);
+                            var room = r.Node!.Value;
+                            if (!visited.Contains(room))
+                            {
+                                Wait(waitingOnRoom, room, edge, to);
+                                return;
+                            }
                         }
                     }
-                    if (result == null)
-                        result = itemRequirements;
-                    else
-                        result.IntersectWith(itemRequirements);
+                    Visit(to);
                 }
-                return result ?? [];
+
+                // Picking up an item always takes the key placed in it, so withholding a key means avoiding
+                // every item that holds it.
+                bool IsAvoided(Node node) =>
+                    node == withoutRoom ||
+                    (withoutKey != null && _state.ItemToKey.TryGetValue(node, out var placed) && placed == withoutKey);
+
+                void Visit(Node node)
+                {
+                    if (!visited.Add(node))
+                        return;
+
+                    queue.Enqueue(node);
+                    Release(waitingOnRoom, node);
+                    if (!node.IsItem)
+                        return;
+
+                    if (_state.ItemToKey.TryGetValue(node, out var placed))
+                    {
+                        AddKey(placed);
+                        return;
+                    }
+                    foreach (var key in GetSlotKeys(node))
+                    {
+                        if (key != withoutKey)
+                            AddKey(key);
+                    }
+                }
+
+                void AddKey(Key key)
+                {
+                    if (keys.Add(key))
+                        Release(waitingOnKey, key);
+                }
+
+                void Release<T>(Dictionary<T, List<(Edge, Node)>> waiting, T met) where T : notnull
+                {
+                    if (!waiting.TryGetValue(met, out var edges))
+                        return;
+                    waiting.Remove(met);
+                    foreach (var e in edges)
+                        retry.Push(e);
+                }
             }
 
-            HashSet<Requirement>? Final(Node input, HashSet<Node> visited)
+            private static void Wait<T>(Dictionary<T, List<(Edge, Node)>> waiting, T missing, Edge edge, Node to) where T : notnull
             {
-                if (finalMap.TryGetValue(input, out var result))
-                    return result;
-
-                if (!visited.Add(input))
-                    return null;
-
-                result = [];
-                foreach (var r in map[input])
+                if (!waiting.TryGetValue(missing, out var edges))
                 {
-                    if (r.Key is Key k)
-                    {
-                        result.UnionWith(keyMap[k]);
-                    }
-                    else if (r.Node is Node n)
-                    {
-                        var sub = Final(n, visited);
-                        if (sub != null)
-                        {
-                            result.UnionWith(sub);
-                        }
-                        if (!r.IsSoft)
-                        {
-                            result.Add(r);
-                        }
-                    }
+                    edges = [];
+                    waiting[missing] = edges;
+                }
+                edges.Add((edge, to));
+            }
+
+            // A reusable key has one copy, so once placed no empty slot can hold it.
+            private Key[] GetSlotKeys(Node item)
+            {
+                if (!_slotKeys.TryGetValue(item, out var result))
+                {
+                    result = _usedKeys
+                        .Where(x => (item.Group & x.Group) == x.Group)
+                        .Where(x => x.Kind != KeyKind.Reusuable || _state.ItemToKey.GetKeysContainingValue(x).Count == 0)
+                        .ToArray();
+                    _slotKeys[item] = result;
                 }
                 return result;
             }
@@ -576,7 +659,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             if (checklistItem.Need.Length > 0)
                 return false;
 
-            return edge.RequiredNodes.All(state.Visited.Contains);
+            return edge.RequiredNodes.All(x => state.Visited.Contains(x) || state.Guaranteed.Contains(x));
         }
 
         private sealed class State
@@ -587,6 +670,10 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             public ImmutableHashSet<Edge> OneWay { get; private set; } = [];
             public ImmutableHashSet<Node> SpareItems { get; private set; } = [];
             public ImmutableHashSet<Node> Visited { get; private set; } = [];
+            // Rooms the player must have been through before this subgraph began. They count towards
+            // edge requirements but are not visited here, so a way back into one is still followed.
+            public ImmutableHashSet<Node> Guaranteed { get; private set; } = [];
+            public ImmutableHashSet<Edge> Crossed { get; private set; } = [];
             public ImmutableMultiSet<Key> Keys { get; private set; } = ImmutableMultiSet<Key>.Empty;
             public ImmutableOneToManyDictionary<Node, Key> ItemToKey { get; private set; } = ImmutableOneToManyDictionary<Node, Key>.Empty;
             public ImmutableList<string> Log { get; private set; } = [];
@@ -604,16 +691,19 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                 OneWay = state.OneWay;
                 SpareItems = state.SpareItems;
                 Visited = state.Visited;
+                Guaranteed = state.Guaranteed;
+                Crossed = state.Crossed;
                 Keys = state.Keys;
                 ItemToKey = state.ItemToKey;
                 Log = state.Log;
             }
 
-            public State Clear(IEnumerable<Node> visited, IEnumerable<Key> keys, IEnumerable<Edge> next)
+            public State Clear(IEnumerable<Node> guaranteed, IEnumerable<Key> keys, IEnumerable<Edge> next)
             {
                 var result = new State(this)
                 {
-                    Visited = ImmutableHashSet<Node>.Empty.Union(visited),
+                    Visited = [],
+                    Guaranteed = ImmutableHashSet<Node>.Empty.Union(guaranteed),
                     Keys = ImmutableMultiSet<Key>.Empty.AddRange(keys),
                     Next = ImmutableHashSet<Edge>.Empty.Union(next),
                     OneWay = [],
@@ -622,17 +712,25 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                 return result;
             }
 
-            public State Fork(IEnumerable<Node> visited, IEnumerable<Key> keys, IEnumerable<Edge> next)
+            public State Fork(IEnumerable<Node> guaranteed, IEnumerable<Key> keys, IEnumerable<Edge> next)
             {
                 var result = new State(this)
                 {
                     Parent = this,
-                    Visited = ImmutableHashSet<Node>.Empty.Union(visited),
+                    Visited = [],
+                    Guaranteed = ImmutableHashSet<Node>.Empty.Union(guaranteed),
                     Keys = ImmutableMultiSet<Key>.Empty.AddRange(keys),
                     Next = ImmutableHashSet<Edge>.Empty.Union(next),
                     OneWay = [],
                     SpareItems = []
                 };
+                return result;
+            }
+
+            public State Cross(Edge edge)
+            {
+                var result = new State(this);
+                result.Crossed = Crossed.Add(edge);
                 return result;
             }
 
@@ -662,6 +760,8 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                         throw new ArgumentException("Parent to join with not found", nameof(joinParent));
 
                     result.Visited = result.Visited.Union(curr.Visited);
+                    result.Guaranteed = result.Guaranteed.Union(curr.Guaranteed);
+                    result.Crossed = result.Crossed.Union(curr.Crossed);
                     result.Keys = result.Keys.AddRange(curr.Keys);
                     result.Next = result.Next.Union(curr.Next);
                     result.OneWay = result.OneWay.Union(curr.OneWay);
@@ -720,9 +820,38 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                 return result;
             }
 
+            // Whether any edge is left to open. A door back into a room passed before this subgraph began
+            // is not: that room was dealt with where it was visited. Nor is one into a room already reached
+            // another way, unless it needs a key, since every lock gets its key placed.
+            public bool HasEdgesLeft => Next.Any(x => !IsFinished(x));
+
+            private bool IsFinished(Edge edge)
+            {
+                var far = Visited.Contains(edge.Source) ? edge.Destination : edge.Source;
+                if (Visited.Contains(far))
+                    return !edge.RequiredKeys.Any();
+                return Guaranteed.Contains(far);
+            }
+
             private bool IsEdgeVisited(Edge edge)
             {
-                return Visited.Contains(edge.Source) && Visited.Contains(edge.Destination);
+                return (Visited.Contains(edge.Source) || IsBehind(edge.Source)) &&
+                    (Visited.Contains(edge.Destination) || IsBehind(edge.Destination));
+            }
+
+            // A guaranteed room that no enclosing subgraph has visited was passed before a no return edge.
+            // It is behind the player, so it is not explored again. One an enclosing subgraph has visited
+            // is still walked into, to join back to it.
+            public bool IsBehind(Node node)
+            {
+                if (!Guaranteed.Contains(node) || Visited.Contains(node))
+                    return false;
+                for (var parent = Parent; parent != null; parent = parent.Parent)
+                {
+                    if (parent.Visited.Contains(node))
+                        return false;
+                }
+                return true;
             }
 
             public State PlaceKey(Node item, Key key)
