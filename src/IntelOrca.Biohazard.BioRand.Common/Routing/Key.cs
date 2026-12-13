@@ -15,6 +15,6 @@ namespace IntelOrca.Biohazard.BioRand.Routing
         public bool Equals(Key other) => id == other.Id;
         public override string ToString() => $"#{Id} ({Label})" ?? $"#{Id}";
         public static bool operator ==(Key lhs, Key rhs) => lhs.Equals(rhs);
-        public static bool operator !=(Key lhs, Key rhs) => lhs != rhs;
+        public static bool operator !=(Key lhs, Key rhs) => !lhs.Equals(rhs);
     }
 }

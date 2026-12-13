@@ -6,6 +6,21 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
     public class TestGraphBuilder
     {
         [Fact]
+        public void KeysAndRequirements_CompareWithInequality()
+        {
+            var builder = new GraphBuilder();
+            var key0 = builder.Key("KEY 0");
+            var key1 = builder.Key("KEY 1");
+            var room0 = builder.Room("ROOM 0");
+
+            Assert.True(key0 != key1);
+            var sameKey = key0;
+            Assert.False(key0 != sameKey);
+            Assert.True(new Requirement(key0) != new Requirement(room0));
+            Assert.False(new Requirement(key0) != new Requirement(key0));
+        }
+
+        [Fact]
         public void NoDuplicateEdge_Simple()
         {
             var builder = new GraphBuilder();
