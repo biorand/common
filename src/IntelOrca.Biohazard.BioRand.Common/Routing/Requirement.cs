@@ -45,7 +45,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
         public override string? ToString() => _value.ToString();
 
         public static bool operator ==(Requirement lhs, Requirement rhs) => lhs.Equals(rhs);
-        public static bool operator !=(Requirement lhs, Requirement rhs) => lhs != rhs;
+        public static bool operator !=(Requirement lhs, Requirement rhs) => !lhs.Equals(rhs);
 
         public static implicit operator Requirement(Key k) => new(k);
         public static implicit operator Requirement(Node n) => new(n);
