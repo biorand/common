@@ -16,9 +16,12 @@ namespace IntelOrca.Biohazard.BioRand
         private const string StatusGenerating = "Generating";
         private const string StatusUploading = "Uploading";
 
+        private const string GenerateFailedReason = "An internal error occured generating the randomizer.";
+        private const string UploadFailedReason = "An internal error occurred uploading the randomizer.";
+
         private static readonly JsonSerializerOptions _options;
 
-        private readonly HttpClient _httpClient = new();
+        private readonly HttpClient _httpClient;
         private readonly GeneratorAssetUploadHelper _assetUploadHelper;
         private readonly IRandomizerAgentHandler _handler;
         private readonly SemaphoreSlim _semaphore = new SemaphoreSlim(1);
@@ -47,7 +50,13 @@ namespace IntelOrca.Biohazard.BioRand
         }
 
         public RandomizerAgent(string baseUri, string apiKey, int gameId, IRandomizerAgentHandler handler)
+            : this(baseUri, apiKey, gameId, handler, new HttpClient())
         {
+        }
+
+        internal RandomizerAgent(string baseUri, string apiKey, int gameId, IRandomizerAgentHandler handler, HttpClient httpClient)
+        {
+            _httpClient = httpClient;
             BaseUri = baseUri;
             ApiKey = apiKey;
             GameId = gameId;
@@ -276,18 +285,22 @@ namespace IntelOrca.Biohazard.BioRand
 
         private async Task GenerateRandomizer(QueueResponseItem q)
         {
-            var randomizerInput = new RandomizerInput()
-            {
-                UserName = q.UserName,
-                ProfileName = q.ProfileName,
-                ProfileAuthor = q.ProfileUserName,
-                ProfileDescription = q.ProfileDescription,
-                Seed = q.Seed,
-                Configuration = RandomizerConfiguration.FromJson(q.Config!)
-            };
-
+            // The rando is assigned to this agent from generator/begin onwards, so every way out of
+            // here must either finish it (generator/end) or fail it (generator/fail). Otherwise it
+            // sits in "Processing" until the server times it out, which looks like a hang to the user.
+            var uploading = false;
             try
             {
+                var randomizerInput = new RandomizerInput()
+                {
+                    UserName = q.UserName,
+                    ProfileName = q.ProfileName,
+                    ProfileAuthor = q.ProfileUserName,
+                    ProfileDescription = q.ProfileDescription,
+                    Seed = q.Seed,
+                    Configuration = RandomizerConfiguration.FromJson(q.Config!)
+                };
+
                 await SetStatusAsync(StatusGenerating);
                 RandomizerOutput output;
                 try
@@ -296,42 +309,58 @@ namespace IntelOrca.Biohazard.BioRand
                 }
                 catch (Exception ex)
                 {
-                    var reason = ex is RandomizerUserException ue ? ue.Message : "An internal error occured generating the randomizer.";
-                    await PostAsync<object>("generator/fail", new
-                    {
-                        Id,
-                        RandoId = q.Id,
-                        Reason = reason
-                    });
+                    var reason = ex is RandomizerUserException ue ? ue.Message : GenerateFailedReason;
                     _handler.LogError(ex, "Failed to generate randomizer");
+                    await TryReportFailureAsync(q.Id, reason);
                     return;
                 }
 
+                uploading = true;
                 await SetStatusAsync(StatusUploading);
                 _handler.LogInfo($"Uploading rando {q.Id}...");
-                try
+                foreach (var asset in output.Assets)
                 {
-                    foreach (var asset in output.Assets)
-                    {
-                        await _assetUploadHelper.UploadAsync(Id, q.Id, asset);
-                    }
-                    await PostAsync<object>("generator/end", new
-                    {
-                        Id,
-                        RandoId = q.Id,
-                        output.Instructions,
-                        output.RequiredUserTags
-                    });
-                    _handler.LogInfo($"Uploaded rando {q.Id}");
+                    await _assetUploadHelper.UploadAsync(Id, q.Id, asset);
                 }
-                catch (Exception ex)
+                await PostAsync<object>("generator/end", new
                 {
-                    _handler.LogError(ex, "Failed to upload rando");
-                }
+                    Id,
+                    RandoId = q.Id,
+                    output.Instructions,
+                    output.RequiredUserTags
+                });
+                _handler.LogInfo($"Uploaded rando {q.Id}");
+            }
+            catch (Exception ex)
+            {
+                _handler.LogError(ex, uploading ? "Failed to upload rando" : "Failed to generate randomizer");
+                await TryReportFailureAsync(q.Id, uploading ? UploadFailedReason : GenerateFailedReason);
             }
             finally
             {
                 await SetStatusAsync(StatusIdle);
+            }
+        }
+
+        /// <summary>
+        /// Tells the server the rando failed so the user sees an error straight away. This is best
+        /// effort: if the server has already given up on the rando (e.g. it timed out) it refuses,
+        /// and that is only logged.
+        /// </summary>
+        private async Task TryReportFailureAsync(int randoId, string reason)
+        {
+            try
+            {
+                await PostAsync<object>("generator/fail", new
+                {
+                    Id,
+                    RandoId = randoId,
+                    Reason = reason
+                });
+            }
+            catch (Exception ex)
+            {
+                _handler.LogError(ex, $"Failed to report failure of rando {randoId}");
             }
         }
 
