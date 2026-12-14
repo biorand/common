@@ -309,9 +309,9 @@ namespace IntelOrca.Biohazard.BioRand
                 }
                 catch (Exception ex)
                 {
-                    var reason = ex is RandomizerUserException ue ? ue.Message : GenerateFailedReason;
+                    // Report before logging, so a logger that throws cannot stop the report
+                    await TryReportFailureAsync(q.Id, ex is RandomizerUserException ue ? ue.Message : GenerateFailedReason);
                     _handler.LogError(ex, "Failed to generate randomizer");
-                    await TryReportFailureAsync(q.Id, reason);
                     return;
                 }
 
@@ -333,8 +333,8 @@ namespace IntelOrca.Biohazard.BioRand
             }
             catch (Exception ex)
             {
-                _handler.LogError(ex, uploading ? "Failed to upload rando" : "Failed to generate randomizer");
                 await TryReportFailureAsync(q.Id, uploading ? UploadFailedReason : GenerateFailedReason);
+                _handler.LogError(ex, uploading ? "Failed to upload rando" : "Failed to generate randomizer");
             }
             finally
             {

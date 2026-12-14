@@ -102,6 +102,25 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             Assert.DoesNotContain("Failed to get randomizer queue", handler.Errors);
         }
 
+        [Fact]
+        public async Task ThrowingLoggerStillReportsGenerationFailure()
+        {
+            var server = new FakeGeneratorServer();
+            await server.RunAgentAsync(new Handler { Exception = new InvalidOperationException(), ThrowOnError = true });
+
+            Assert.NotEmpty(server.Bodies("generator/fail"));
+        }
+
+        [Fact]
+        public async Task ThrowingLoggerStillReportsUploadFailure()
+        {
+            var server = new FakeGeneratorServer();
+            server.Responses["generator/asset"] = HttpStatusCode.RequestEntityTooLarge;
+            await server.RunAgentAsync(new Handler { ThrowOnError = true });
+
+            Assert.Equal("An internal error occurred uploading the randomizer.", server.Bodies("generator/fail")[0].GetProperty("reason").GetString());
+        }
+
         private sealed class FakeGeneratorServer
         {
             private readonly ConcurrentQueue<(string Path, string Body)> _requests = new();
@@ -198,7 +217,14 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
                     "instructions"));
             }
 
-            public void LogError(Exception ex, string message) => Errors.Add(message);
+            public bool ThrowOnError { get; init; }
+
+            public void LogError(Exception ex, string message)
+            {
+                Errors.Add(message);
+                if (ThrowOnError)
+                    throw new InvalidOperationException("Logger failed");
+            }
             public void LogInfo(string message) { }
         }
 
