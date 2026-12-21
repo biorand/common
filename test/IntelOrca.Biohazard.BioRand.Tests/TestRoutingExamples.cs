@@ -30,6 +30,26 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             Assert.True(route.AllNodesVisited);
         }
 
+        [Fact]
+        public void Example_RE2_LEON_A_DoorOrderBias()
+        {
+            var testCase = GetTestCase("re2", 0, 0);
+            var options = new RouteFinderOptions { DoorOrderBias = 1 };
+            for (var seed = 0; seed < 10; seed++)
+            {
+                var route = testCase.Graph.GenerateRoute(seed, options);
+                foreach (var k in route.Graph.Keys)
+                {
+                    var count = route.GetItemsContainingKey(k).Count;
+                    if (!testCase.Expectations.TryGetValue(k, out var expectedCount))
+                        expectedCount = [0, 0];
+                    Assert.InRange(count, expectedCount[0], expectedCount[1]);
+                }
+                Assert.True(route.AllNodesVisited);
+                Assert.Equal(RouteSolverResult.Ok, route.Solve());
+            }
+        }
+
         private static TestCaseGraph GetTestCase(string name, int player, int scenario)
         {
             var exampleGraph = GetExampleGraph(name);

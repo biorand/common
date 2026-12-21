@@ -10,10 +10,12 @@ namespace IntelOrca.Biohazard.BioRand.Routing
     public class RouteFinder
     {
         private readonly Random _rng = new Random();
+        private readonly int? _seed;
         private readonly RouteFinderOptions _options = new RouteFinderOptions();
 
         public RouteFinder(int? seed = null, RouteFinderOptions? options = null)
         {
+            _seed = seed;
             if (seed != null)
                 _rng = new Random(seed.Value);
             if (options != null)
@@ -22,8 +24,33 @@ namespace IntelOrca.Biohazard.BioRand.Routing
 
         public Route Find(Graph input, CancellationToken ct = default)
         {
+            var bias = _options.DoorOrderBias;
+            if (double.IsNaN(bias) || double.IsInfinity(bias) || bias < 0)
+                throw new ArgumentOutOfRangeException(nameof(RouteFinderOptions.DoorOrderBias), bias, "Door order bias must be zero or a positive finite number.");
+
+            var route = Find(input, _options, _rng, ct);
+            if (bias == 0 || IsSolved(route))
+                return route;
+
+            // The bias only changes the order doors are tried in, but the search makes a limited number of
+            // tries at each door, and a one way exit into a dead end can drop doors still to open while
+            // the route still counts as complete. Either can lose a route the default order finds, so fall
+            // back to the default order from the same seed, and so never lose a seed the default solves.
+            var unbiased = new RouteFinderOptions
+            {
+                DebugDepthLimit = _options.DebugDepthLimit,
+                DebugDeadendCallback = _options.DebugDeadendCallback,
+            };
+            var fallback = Find(input, unbiased, _seed is int seed ? new Random(seed) : new Random(), ct);
+            return IsSolved(fallback) ? fallback : route;
+        }
+
+        private static bool IsSolved(Route route) => route.AllNodesVisited && route.Solve() == RouteSolverResult.Ok;
+
+        private static Route Find(Graph input, RouteFinderOptions options, Random rng, CancellationToken ct)
+        {
             var state = new State(input);
-            state = DoSubgraph(_options, state, input.Start, _rng, false, 0, ct);
+            state = DoSubgraph(options, state, input.Start, rng, false, 0, ct);
             return GetRoute(state);
         }
 
@@ -73,7 +100,7 @@ namespace IntelOrca.Biohazard.BioRand.Routing
 
             // Choose a door to open
             var bestState = state;
-            var edgeToRequiredKeys = SortEdgesWithRequirements(rng, state);
+            var edgeToRequiredKeys = SortEdgesWithRequirements(options, rng, state);
             foreach (var required in edgeToRequiredKeys)
             {
                 // TODO do something better here
@@ -114,14 +141,47 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             return FollowNoReturnExits(options, bestState, rng, depth, ct);
         }
 
-        private static List<Key>[] SortEdgesWithRequirements(Random rng, State state)
+        private static List<Key>[] SortEdgesWithRequirements(RouteFinderOptions options, Random rng, State state)
         {
-            var next = Shuffle(rng, state.Next
-                .OrderBy(x => x)
-                .Select(x => GetRequiredKeys(state, x))
-                .Where(x => x.Count != 0));
-            Array.Sort(next, Compare);
-            return next;
+            if (options.DoorOrderBias <= 0)
+            {
+                var next = Shuffle(rng, state.Next
+                    .OrderBy(x => x)
+                    .Select(x => GetRequiredKeys(state, x, deferRooms: false))
+                    .Where(x => x.Count != 0));
+                Array.Sort(next, Compare);
+                return next;
+            }
+
+            // A door that also needs a room cannot open before that room is reached, so its keys are best
+            // placed then, from the larger set of spots reachable by that time. Such doors are still tried
+            // last, as their keys can sometimes only be placed now: before a one way fork, say, whose own
+            // spots cannot hold them.
+            var ready = new List<Edge>();
+            var waiting = new List<Edge>();
+            foreach (var edge in state.Next.OrderBy(x => x))
+                (HasRequiredRooms(state, edge) ? ready : waiting).Add(edge);
+
+            // Doors that lead on are tried first, so a door into a side room tends to get its keys from the
+            // larger area found by then. A stable sort keeps the weighted order between doors with as many
+            // keys placed.
+            var candidates = ready
+                .Select(x => (Edge: x, Keys: GetRequiredKeys(state, x, deferRooms: true)))
+                .Where(x => x.Keys.Count != 0)
+                .ToArray();
+            if (candidates.Length > 1)
+            {
+                var counter = new SpotCounter(state, candidates.Select(x => x.Edge).ToArray());
+                candidates = WeightedShuffle(rng, candidates, x => options.DoorOrderBias * Math.Log(1 + counter.GetLeadsOn(x.Edge)))
+                    .ToArray();
+            }
+            return candidates
+                .Select(x => x.Keys)
+                .OrderBy(CountPlacedKeys)
+                .Concat(waiting
+                    .Select(x => GetRequiredKeys(state, x, deferRooms: true))
+                    .Where(x => x.Count != 0))
+                .ToArray();
 
             int Compare(List<Key> a, List<Key> b)
             {
@@ -142,6 +202,147 @@ namespace IntelOrca.Biohazard.BioRand.Routing
                 }
                 return result;
             }
+        }
+
+        // Measures how much opening a door leads on, in empty spots not yet reached: the larger of the
+        // spots reachable only through that door, and the spots it opens up on its own.
+        // - Only through it: every other door left open. Many for a door into a large area, a spot or two
+        //   for a side room, none for one of several ways in. A key that only fits a spot behind the door
+        //   (such as one made there) counts as missing without it, so the door gets the credit for what
+        //   that key opens.
+        // - On its own: every other door that could be opened now kept shut. This credits each of several
+        //   doors into the same large area, where the first measure gives each none.
+        // Locks further on count as open once a reached spot holds their key, or is empty and could hold
+        // it, however many copies they take: the counts only rank doors. Neither crosses a no return edge,
+        // as the area past it is routed on its own once every door here is open, so opening a door into it
+        // adds nothing to the spots available now.
+        private sealed class SpotCounter
+        {
+            private readonly State _state;
+            private readonly Edge[] _doors;
+            private readonly Dictionary<int, Key[]> _slotKeys = [];
+            private int? _allOpen;
+            private int? _allShut;
+
+            public SpotCounter(State state, Edge[] doors)
+            {
+                _state = state;
+                _doors = doors;
+            }
+
+            public int GetLeadsOn(Edge door)
+            {
+                _allOpen ??= Count(_ => false, null);
+                _allShut ??= Count(x => _doors.Any(d => IsSameEdge(x, d)), null);
+                var onlyThrough = _allOpen.Value - Count(x => IsSameEdge(x, door), null);
+                var onItsOwn = Count(x => !IsSameEdge(x, door) && _doors.Any(d => IsSameEdge(x, d)), door) - _allShut.Value;
+                return Math.Max(0, Math.Max(onlyThrough, onItsOwn));
+            }
+
+            private int Count(Func<Edge, bool> isShut, Edge? forced)
+            {
+                var graph = _state.Input;
+                var reached = new HashSet<Node>(_state.Visited);
+                reached.UnionWith(_state.Guaranteed);
+                var keys = new HashSet<Key>(_state.Keys);
+                var queue = new Queue<Node>();
+                var waiting = new List<(Edge Edge, Node To)>();
+                var count = 0;
+                foreach (var node in _state.Visited)
+                    Reach(node, isNew: false);
+
+                while (true)
+                {
+                    while (queue.Count != 0)
+                    {
+                        var node = queue.Dequeue();
+                        foreach (var e in graph.GetApplicableEdgesFrom(node))
+                        {
+                            if (e.Kind == EdgeKind.NoReturn)
+                                continue;
+                            if (isShut(e))
+                                continue;
+                            var other = e.Inverse(node);
+                            if (reached.Contains(other))
+                                continue;
+                            if (CanPass(e))
+                                Reach(other, isNew: true);
+                            else
+                                waiting.Add((e, other));
+                        }
+                    }
+
+                    // Keys and rooms found since an edge was set aside may now let it through.
+                    var opened = false;
+                    for (var i = waiting.Count - 1; i >= 0; i--)
+                    {
+                        var (e, to) = waiting[i];
+                        if (reached.Contains(to))
+                        {
+                            waiting.RemoveAt(i);
+                        }
+                        else if (CanPass(e))
+                        {
+                            waiting.RemoveAt(i);
+                            Reach(to, isNew: true);
+                            opened = true;
+                        }
+                    }
+                    if (!opened)
+                        break;
+                }
+                return count;
+
+                // The door opened on its own passes as its keys would be placed for it.
+                bool CanPass(Edge e) =>
+                    (forced is Edge f && IsSameEdge(e, f)) ||
+                    (e.RequiredNodes.All(reached.Contains) && e.RequiredKeys.All(keys.Contains));
+
+                void Reach(Node node, bool isNew)
+                {
+                    reached.Add(node);
+                    queue.Enqueue(node);
+                    if (!node.IsItem)
+                        return;
+                    if (_state.ItemToKey.TryGetValue(node, out var placed))
+                    {
+                        keys.Add(placed);
+                        return;
+                    }
+                    if (isNew)
+                        count++;
+                    keys.UnionWith(GetSlotKeys(node.Group));
+                }
+            }
+
+            // Parallel edges between the same rooms are told apart by their requirements.
+            private static bool IsSameEdge(Edge a, Edge b) =>
+                a.Source == b.Source && a.Destination == b.Destination && a.Kind == b.Kind && a.Requires == b.Requires;
+
+            // A reusable key has one copy, so once placed no empty spot can hold it.
+            private Key[] GetSlotKeys(int group)
+            {
+                if (!_slotKeys.TryGetValue(group, out var result))
+                {
+                    result = _state.Input.Keys
+                        .Where(x => (group & x.Group) == x.Group)
+                        .Where(x => x.Kind != KeyKind.Reusuable || _state.ItemToKey.GetKeysContainingValue(x).Count == 0)
+                        .ToArray();
+                    _slotKeys[group] = result;
+                }
+                return result;
+            }
+        }
+
+        // A random order in which each item comes earlier the greater its weight, given as a logarithm so
+        // that large weights do not overflow (Efraimidis-Spirakis, ranks compared as logarithms).
+        private static IEnumerable<T> WeightedShuffle<T>(Random rng, IEnumerable<T> items, Func<T, double> logWeight)
+        {
+            return items
+                .Select(x => (Item: x, Rank: Math.Log(-Math.Log(1 - rng.NextDouble())) - logWeight(x)))
+                .ToArray()
+                .OrderBy(x => x.Rank)
+                .Select(x => x.Item);
         }
 
         private static State Expand(State state)
@@ -178,13 +379,17 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             return state;
         }
 
-        private static List<Key> GetRequiredKeys(State state, Edge edge)
+        private static List<Key> GetRequiredKeys(State state, Edge edge, bool deferRooms)
         {
             var required = GetMissingKeys(state, state.Keys, edge);
             var newKeys = state.Keys.AddRange(required);
             foreach (var n in state.Next.OrderBy(x => x))
             {
                 if (n.Equals(edge))
+                    continue;
+
+                // A door whose rooms are not reached yet cannot open now, so it cannot take the keys.
+                if (deferRooms && !HasRequiredRooms(state, n))
                     continue;
 
                 var missingKeys = GetMissingKeys(state, newKeys, n);
@@ -659,6 +864,11 @@ namespace IntelOrca.Biohazard.BioRand.Routing
             if (checklistItem.Need.Length > 0)
                 return false;
 
+            return HasRequiredRooms(state, edge);
+        }
+
+        private static bool HasRequiredRooms(State state, Edge edge)
+        {
             return edge.RequiredNodes.All(x => state.Visited.Contains(x) || state.Guaranteed.Contains(x));
         }
 
