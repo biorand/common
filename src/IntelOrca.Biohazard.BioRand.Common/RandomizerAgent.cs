@@ -16,8 +16,16 @@ namespace IntelOrca.Biohazard.BioRand
         private const string StatusGenerating = "Generating";
         private const string StatusUploading = "Uploading";
 
-        private const string GenerateFailedReason = "An internal error occured generating the randomizer.";
+        // The server recognises these texts and tells the player something friendlier, so changing
+        // one means teaching the server (GenerationFailure in biorand-cloud) the new text first
+        private const string GenerateFailedReason = "An internal error occurred generating the randomizer.";
         private const string UploadFailedReason = "An internal error occurred uploading the randomizer.";
+
+        /// <summary>
+        /// The most characters of an exception sent to the server, which stores fewer. The type and
+        /// message come first, so what is cut is the end of the stack trace.
+        /// </summary>
+        private const int MaxFailureDetailLength = 16 * 1024;
 
         private static readonly JsonSerializerOptions _options;
 
@@ -310,7 +318,10 @@ namespace IntelOrca.Biohazard.BioRand
                 catch (Exception ex)
                 {
                     // Report before logging, so a logger that throws cannot stop the report
-                    await TryReportFailureAsync(q.Id, ex is RandomizerUserException ue ? ue.Message : GenerateFailedReason);
+                    if (ex is RandomizerUserException)
+                        await TryReportFailureAsync(q.Id, ex.Message);
+                    else
+                        await TryReportFailureAsync(q.Id, GenerateFailedReason, ex);
                     _handler.LogError(ex, "Failed to generate randomizer");
                     return;
                 }
@@ -333,7 +344,7 @@ namespace IntelOrca.Biohazard.BioRand
             }
             catch (Exception ex)
             {
-                await TryReportFailureAsync(q.Id, uploading ? UploadFailedReason : GenerateFailedReason);
+                await TryReportFailureAsync(q.Id, uploading ? UploadFailedReason : GenerateFailedReason, ex);
                 _handler.LogError(ex, uploading ? "Failed to upload rando" : "Failed to generate randomizer");
             }
             finally
@@ -347,7 +358,12 @@ namespace IntelOrca.Biohazard.BioRand
         /// effort: if the server has already given up on the rando (e.g. it timed out) it refuses,
         /// and that is only logged.
         /// </summary>
-        private async Task TryReportFailureAsync(int randoId, string reason)
+        /// <param name="reason">What the player is told.</param>
+        /// <param name="error">
+        /// The internal error behind it, which the server shows to administrators and testers only.
+        /// A server that does not know about it ignores it.
+        /// </param>
+        private async Task TryReportFailureAsync(int randoId, string reason, Exception? error = null)
         {
             try
             {
@@ -355,13 +371,29 @@ namespace IntelOrca.Biohazard.BioRand
                 {
                     Id,
                     RandoId = randoId,
-                    Reason = reason
+                    Reason = reason,
+                    Detail = error == null ? null : DescribeError(error)
                 });
             }
             catch (Exception ex)
             {
                 _handler.LogError(ex, $"Failed to report failure of rando {randoId}");
             }
+        }
+
+        private static string DescribeError(Exception error)
+        {
+            string text;
+            try
+            {
+                text = error.ToString();
+            }
+            catch
+            {
+                // An exception that cannot describe itself must not stop the report
+                text = error.GetType().ToString();
+            }
+            return text.Length <= MaxFailureDetailLength ? text : text.Substring(0, MaxFailureDetailLength);
         }
 
         private Task<T> GetAsync<T>(string path) where T : class => SendAsync<T>(HttpMethod.Get, path)!;
