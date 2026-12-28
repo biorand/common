@@ -42,6 +42,7 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             var fail = Assert.Single(server.Bodies("generator/fail"));
             Assert.Equal(RandoId, fail.GetProperty("randoId").GetInt32());
             Assert.Equal("An internal error occurred uploading the randomizer.", fail.GetProperty("reason").GetString());
+            Assert.Contains("RequestEntityTooLarge", fail.GetProperty("detail").GetString());
             Assert.Equal(0, server.Count("generator/end"));
             Assert.Contains("Failed to upload rando", handler.Errors);
         }
@@ -76,16 +77,45 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
 
             var fail = Assert.Single(server.Bodies("generator/fail"));
             Assert.Equal("Too many enemies.", fail.GetProperty("reason").GetString());
+            Assert.Equal(JsonValueKind.Null, fail.GetProperty("detail").ValueKind);
         }
 
         [Fact]
-        public async Task InternalExceptionReportsGenericMessage()
+        public async Task InternalExceptionReportsGenericMessageAndDetail()
         {
             var server = new FakeGeneratorServer();
-            await server.RunAgentAsync(new Handler { Exception = new InvalidOperationException("secret detail") });
+            await server.RunAgentAsync(new Handler
+            {
+                Exception = new InvalidOperationException("Duplicate GUID", new ArgumentException("Inner problem"))
+            });
 
             var fail = Assert.Single(server.Bodies("generator/fail"));
-            Assert.Equal("An internal error occured generating the randomizer.", fail.GetProperty("reason").GetString());
+            Assert.Equal("An internal error occurred generating the randomizer.", fail.GetProperty("reason").GetString());
+            var detail = fail.GetProperty("detail").GetString()!;
+            Assert.StartsWith("System.InvalidOperationException: Duplicate GUID", detail);
+            Assert.Contains("System.ArgumentException: Inner problem", detail);
+        }
+
+        [Fact]
+        public async Task LongExceptionIsCutKeepingItsStart()
+        {
+            var server = new FakeGeneratorServer();
+            await server.RunAgentAsync(new Handler { Exception = new InvalidOperationException("Start" + new string('x', 1_000_000)) });
+
+            var fail = Assert.Single(server.Bodies("generator/fail"));
+            var detail = fail.GetProperty("detail").GetString()!;
+            Assert.StartsWith("System.InvalidOperationException: Start", detail);
+            Assert.Equal(16 * 1024, detail.Length);
+        }
+
+        [Fact]
+        public async Task ExceptionThatCannotDescribeItselfIsStillReported()
+        {
+            var server = new FakeGeneratorServer();
+            await server.RunAgentAsync(new Handler { Exception = new UndescribableException() });
+
+            var fail = Assert.Single(server.Bodies("generator/fail"));
+            Assert.Contains(nameof(UndescribableException), fail.GetProperty("detail").GetString());
         }
 
         [Fact]
@@ -119,6 +149,11 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             await server.RunAgentAsync(new Handler { ThrowOnError = true });
 
             Assert.Equal("An internal error occurred uploading the randomizer.", server.Bodies("generator/fail")[0].GetProperty("reason").GetString());
+        }
+
+        private sealed class UndescribableException : Exception
+        {
+            public override string ToString() => throw new InvalidOperationException();
         }
 
         private sealed class FakeGeneratorServer
