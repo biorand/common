@@ -48,7 +48,7 @@ namespace IntelOrca.Biohazard.BioRand.REE
             config.AddCommand<AgentCommand>("agent")
                 .WithData(randomizerFactory)
                 .WithDescription("Runs a remote generator agent for generating randos")
-                .WithExample("agent", "localhost:8080", "-k", "nCF6UaetQJJ053QLwhXqUGR68U85Rcia", "-i", "input.pak");
+                .WithExample("agent", "http://localhost:8080", "--client-id", "<id>", "--client-secret", "<secret>", "-i", "input.pak");
             config.AddCommand<GenerateCommand>("generate")
                 .WithData(randomizerFactory)
                 .WithDescription("Generates a new rando")

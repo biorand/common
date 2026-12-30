@@ -1,6 +1,6 @@
 using System;
-using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -31,7 +31,7 @@ namespace IntelOrca.Biohazard.BioRand
         private Task _runTask = Task.CompletedTask;
 
         public string BaseUri { get; }
-        public string ApiKey { get; }
+        public string ClientId { get; }
         public int GameId { get; }
         public Guid Id { get; private set; }
         public string Status { get; private set; } = StatusIdle;
@@ -49,20 +49,36 @@ namespace IntelOrca.Biohazard.BioRand
             _options.Converters.Add(new UnixDateTimeConverter());
         }
 
-        public RandomizerAgent(string baseUri, string apiKey, int gameId, IRandomizerAgentHandler handler)
-            : this(baseUri, apiKey, gameId, handler, new HttpClient())
+        /// <param name="baseUri">The address of the BioRand API.</param>
+        /// <param name="clientId">The client ID of the app the agent runs as.</param>
+        /// <param name="clientSecret">A client secret of the app.</param>
+        /// <param name="gameId">The game to generate randomizers for.</param>
+        /// <param name="handler">Generates the randomizers.</param>
+        /// <exception cref="ArgumentException">The client ID or secret is missing or not valid.</exception>
+        public RandomizerAgent(string baseUri, string clientId, string clientSecret, int gameId, IRandomizerAgentHandler handler)
+            : this(baseUri, clientId, clientSecret, gameId, handler, new HttpClient())
         {
         }
 
-        internal RandomizerAgent(string baseUri, string apiKey, int gameId, IRandomizerAgentHandler handler, HttpClient httpClient)
+        internal RandomizerAgent(string baseUri, string clientId, string clientSecret, int gameId, IRandomizerAgentHandler handler, HttpClient httpClient)
         {
+            if (string.IsNullOrEmpty(clientId))
+                throw new ArgumentException("A client ID is required.", nameof(clientId));
+            if (clientId.IndexOf(':') != -1)
+                throw new ArgumentException("A client ID can not contain a colon.", nameof(clientId));
+            if (string.IsNullOrEmpty(clientSecret))
+                throw new ArgumentException("A client secret is required.", nameof(clientSecret));
+
             _httpClient = httpClient;
             BaseUri = baseUri;
-            ApiKey = apiKey;
+            ClientId = clientId;
             GameId = gameId;
             _handler = handler;
 
-            _httpClient.DefaultRequestHeaders.Add("X-API-KEY", ApiKey);
+            // A default header, so that the asset uploads which share the client send it too
+            _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(
+                "Basic",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes($"{clientId}:{clientSecret}")));
             _assetUploadHelper = new GeneratorAssetUploadHelper(_httpClient, baseUri, _options);
         }
 
@@ -379,7 +395,10 @@ namespace IntelOrca.Biohazard.BioRand
             }
             var response = await _httpClient.SendAsync(request);
             if (!response.IsSuccessStatusCode)
-                throw new HttpException(response.StatusCode);
+            {
+                var refusal = await HttpRefusal.GetMessageAsync(response);
+                throw new HttpException(refusal ?? $"{response.StatusCode} returned from http request");
+            }
 
             var responseContent = await response.Content.ReadAsStringAsync();
             if (responseContent.Length == 0)
@@ -418,7 +437,7 @@ namespace IntelOrca.Biohazard.BioRand
             public string? Config { get; set; }
         }
 
-        private class HttpException(HttpStatusCode code) : Exception($"{code} returned from http request")
+        private class HttpException(string message) : Exception(message)
         {
         }
 
