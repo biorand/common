@@ -4,20 +4,22 @@ using Xunit;
 
 namespace IntelOrca.Biohazard.BioRand.Common.Tests
 {
+    [Collection(TestAgentCommand.EnvironmentCollection)]
     public class TestAgent
     {
         [Fact]
         public async Task Randomize()
         {
             var host = GetEnv("BIORAND_API_URL", "http://localhost:10285");
-            var apiKey = GetEnv("BIORAND_API_KEY", "");
-            if (string.IsNullOrEmpty(apiKey))
+            var clientId = GetEnv("BIORAND_CLIENT_ID", "");
+            var clientSecret = GetEnv("BIORAND_CLIENT_SECRET", "");
+            if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
             {
-                Assert.Skip("API key is required to run this test.");
+                Assert.Skip("A client ID and secret are required to run this test.");
             }
 
             var game = 1;
-            using var agent = new RandomizerAgent(host, apiKey, game, new Handler());
+            using var agent = new RandomizerAgent(host, clientId, clientSecret, game, new Handler());
             await agent.RunAsync(TestContext.Current.CancellationToken);
         }
 
