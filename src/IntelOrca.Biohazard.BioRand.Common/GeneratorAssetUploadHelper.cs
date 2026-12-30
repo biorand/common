@@ -205,7 +205,10 @@ namespace IntelOrca.Biohazard.BioRand
         {
             using var response = await _httpClient.SendAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode)
-                throw new HttpRequestException($"{response.StatusCode} returned");
+            {
+                var refusal = await HttpRefusal.GetMessageAsync(response);
+                throw new HttpRequestException(refusal ?? $"{response.StatusCode} returned");
+            }
         }
 
         private string GetUri(string path) => $"{_baseUri}/{path}";

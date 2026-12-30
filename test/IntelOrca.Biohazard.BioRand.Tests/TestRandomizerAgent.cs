@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -121,14 +122,111 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             Assert.Equal("An internal error occurred uploading the randomizer.", server.Bodies("generator/fail")[0].GetProperty("reason").GetString());
         }
 
+        [Fact]
+        public async Task EveryRequestSendsClientCredentials()
+        {
+            var server = new FakeGeneratorServer();
+            await server.RunAgentAsync(new Handler());
+
+            Assert.Equal(1, server.Count("generator/asset"));
+            Assert.Equal(1, server.Count("generator/end"));
+            Assert.All(server.Headers, headers =>
+            {
+                // base64 of "client:s\u00e9cret:1" as UTF-8
+                Assert.Equal("Basic Y2xpZW50OnPDqWNyZXQ6MQ==", Assert.Single(headers.GetValues("Authorization")));
+                Assert.False(headers.Contains("X-API-KEY"));
+            });
+        }
+
+        [Theory]
+        [InlineData(null, "secret", "clientId")]
+        [InlineData("", "secret", "clientId")]
+        [InlineData("cli:ent", "secret", "clientId")]
+        [InlineData("client", null, "clientSecret")]
+        [InlineData("client", "", "clientSecret")]
+        public void InvalidCredentialsAreRejected(string? clientId, string? clientSecret, string paramName)
+        {
+            var ex = Assert.Throws<ArgumentException>(() =>
+                new RandomizerAgent("https://example.test", clientId!, clientSecret!, 1, new Handler()));
+            Assert.Equal(paramName, ex.ParamName);
+        }
+
+        [Fact]
+        public void ClientIdIsPublic()
+        {
+            using var agent = new RandomizerAgent("https://example.test", "client", "secret", 1, new Handler());
+            Assert.Equal("client", agent.ClientId);
+        }
+
+        [Theory]
+        [InlineData(HttpStatusCode.Unauthorized, null, "The client ID or secret was not accepted (401 Unauthorized).")]
+        [InlineData(HttpStatusCode.Forbidden, null, "The app has no generator permission for this game (403 Forbidden).")]
+        [InlineData(HttpStatusCode.Forbidden, "Not for\r\n\u001b[31m RE4R.", "The app has no generator permission for this game (403 Forbidden). Server response: Not for [31m RE4R.")]
+        [InlineData(HttpStatusCode.InternalServerError, "detail", "InternalServerError returned from http request")]
+        public async Task RefusedRegistrationIsExplainedAndRetried(HttpStatusCode status, string? body, string expected)
+        {
+            var server = new FakeGeneratorServer { RefuseRegistration = () => Text(status, body) };
+            var handler = new Handler();
+            await server.RunAgentAsync(handler);
+
+            Assert.Equal(2, server.Count("generator/register"));
+            Assert.All(handler.Exceptions, ex => Assert.Equal(expected, ex.Message));
+            Assert.All(handler.Exceptions, ex => Assert.DoesNotContain(FakeGeneratorServer.ClientSecret, ex.ToString()));
+        }
+
+        [Fact]
+        public async Task LongRefusalTextIsCut()
+        {
+            using var response = Text(HttpStatusCode.Forbidden, new string('x', 5000));
+            var message = await HttpRefusal.GetMessageAsync(response);
+
+            Assert.EndsWith("Server response: " + new string('x', HttpRefusal.MaxServerTextLength) + "...", message);
+        }
+
+        [Fact]
+        public async Task HtmlRefusalIsNotIncluded()
+        {
+            using var response = new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("<html></html>", Encoding.UTF8, "text/html")
+            };
+            var message = await HttpRefusal.GetMessageAsync(response);
+
+            Assert.Equal("The app has no generator permission for this game (403 Forbidden).", message);
+        }
+
+        [Fact]
+        public async Task RefusedAssetUploadIsExplained()
+        {
+            var server = new FakeGeneratorServer();
+            server.Responses["generator/asset"] = HttpStatusCode.Unauthorized;
+            var handler = new Handler();
+            await server.RunAgentAsync(handler);
+
+            Assert.Contains(handler.Exceptions, ex => ex.Message == "The client ID or secret was not accepted (401 Unauthorized).");
+        }
+
+        private static HttpResponseMessage Text(HttpStatusCode status, string? body) => new(status)
+        {
+            Content = body == null ? null : new StringContent(body, Encoding.UTF8, "text/plain")
+        };
+
         private sealed class FakeGeneratorServer
         {
+            public const string ClientSecret = "s\u00e9cret:1";
+
             private readonly ConcurrentQueue<(string Path, string Body)> _requests = new();
             private readonly CancellationTokenSource _stop = new();
             private int _queueServed;
+            private int _registrations;
 
             public Dictionary<string, HttpStatusCode> Responses { get; } = [];
             public string? FailHeartbeatWithStatus { get; set; }
+
+            /// <summary>Refuses every registration, and stops the agent on its second attempt.</summary>
+            public Func<HttpResponseMessage>? RefuseRegistration { get; init; }
+
+            public ConcurrentQueue<HttpRequestHeaders> Headers { get; } = new();
 
             public int Count(string path) => _requests.Count(r => r.Path == path);
 
@@ -144,7 +242,7 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
 
                 using var httpClient = new HttpClient(new CallbackHttpMessageHandler(HandleAsync));
-                using var agent = new RandomizerAgent("https://example.test", "key", 1, handler, httpClient)
+                using var agent = new RandomizerAgent("https://example.test", "client", ClientSecret, 1, handler, httpClient)
                 {
                     PollTime = TimeSpan.FromMilliseconds(10),
                     RestartTime = TimeSpan.FromMilliseconds(10)
@@ -157,7 +255,7 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
                 {
                 }
 
-                Assert.True(_stop.IsCancellationRequested, "The agent neither finished nor failed the rando.");
+                Assert.True(_stop.IsCancellationRequested, "The agent did not reach the expected outcome.");
             }
 
             private async Task<HttpResponseMessage> HandleAsync(HttpRequestMessage request)
@@ -165,6 +263,14 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
                 var path = request.RequestUri!.AbsolutePath.TrimStart('/');
                 var body = request.Content is StringContent ? await request.Content.ReadAsStringAsync() : "";
                 _requests.Enqueue((path, body));
+                Headers.Enqueue(request.Headers);
+
+                if (path == "generator/register" && RefuseRegistration != null)
+                {
+                    if (Interlocked.Increment(ref _registrations) == 2)
+                        _stop.Cancel();
+                    return RefuseRegistration();
+                }
 
                 if (path == "generator/register")
                     return Json("{\"id\":\"" + Guid.NewGuid() + "\"}");
@@ -200,6 +306,7 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
         {
             public Exception? Exception { get; init; }
             public ConcurrentBag<string> Errors { get; } = [];
+            public ConcurrentBag<Exception> Exceptions { get; } = [];
 
             public RandomizerConfigurationDefinition ConfigurationDefinition => new();
             public RandomizerConfiguration DefaultConfiguration => new();
@@ -222,6 +329,7 @@ namespace IntelOrca.Biohazard.BioRand.Common.Tests
             public void LogError(Exception ex, string message)
             {
                 Errors.Add(message);
+                Exceptions.Add(ex);
                 if (ThrowOnError)
                     throw new InvalidOperationException("Logger failed");
             }

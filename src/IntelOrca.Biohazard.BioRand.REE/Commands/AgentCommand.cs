@@ -11,21 +11,49 @@ namespace IntelOrca.Biohazard.BioRand.REE.Commands
 {
     internal sealed class AgentCommand : AsyncCommand<AgentCommand.Settings>
     {
+        internal const string ClientIdVariable = "BIORAND_CLIENT_ID";
+        internal const string ClientSecretVariable = "BIORAND_CLIENT_SECRET";
+
         public sealed class Settings : CommandSettings
         {
             [Description("Host")]
             [CommandArgument(0, "<host>")]
             public required string Host { get; init; }
 
-            [Description("Seed to generate")]
-            [CommandOption("-k|--key")]
-            public required string ApiKey { get; init; }
+            [Description("Client ID of the app to run as. Defaults to the environment variable " + ClientIdVariable)]
+            [CommandOption("--client-id")]
+            public string? ClientId { get; init; }
+
+            [Description("Client secret of the app. Defaults to the environment variable " + ClientSecretVariable + ", which keeps it out of process lists")]
+            [CommandOption("--client-secret")]
+            public string? ClientSecret { get; init; }
 
             [CommandOption("-i|--input")]
             public required string InputPath { get; init; }
 
             [CommandOption("-b|--beta")]
             public bool Beta { get; init; }
+
+            internal string? GetClientId() => GetOptionOrVariable(ClientId, ClientIdVariable);
+            internal string? GetClientSecret() => GetOptionOrVariable(ClientSecret, ClientSecretVariable);
+
+            private static string? GetOptionOrVariable(string? option, string variable)
+            {
+                return string.IsNullOrEmpty(option) ? Environment.GetEnvironmentVariable(variable) : option;
+            }
+        }
+
+        public override ValidationResult Validate(CommandContext context, Settings settings)
+        {
+            if (string.IsNullOrEmpty(settings.GetClientId()))
+            {
+                return ValidationResult.Error($"Client ID not specified. Use --client-id or set {ClientIdVariable}.");
+            }
+            if (string.IsNullOrEmpty(settings.GetClientSecret()))
+            {
+                return ValidationResult.Error($"Client secret not specified. Use --client-secret or set {ClientSecretVariable}.");
+            }
+            return base.Validate(context, settings);
         }
 
         public override async Task<int> ExecuteAsync(CommandContext context, Settings settings)
@@ -35,7 +63,8 @@ namespace IntelOrca.Biohazard.BioRand.REE.Commands
                     ?? throw new Exception($"{randomizer.GameMoniker} not registered");
             var agent = new RandomizerAgent(
                 settings.Host,
-                settings.ApiKey,
+                settings.GetClientId()!,
+                settings.GetClientSecret()!,
                 gameId,
                 new RandomizerAgentHandler(randomizer, settings.InputPath, settings.Beta));
             var cts = new CancellationTokenSource();
